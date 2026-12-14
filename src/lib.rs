@@ -620,11 +620,9 @@ where
         let hash = self.hash_key(key);
         // SAFETY: index is masked to be within bounds.
         let bucket = unsafe { (&*self.entries).get_unchecked(hash & self.index_mask()) };
-        let mut tag = hash & self.tag_mask();
+        let mut tag = (hash & self.tag_mask()) | ALIVE_BIT;
         if Self::LOCK_FREE_READS {
-            tag = (tag & !VERSION_MASK) | ALIVE_BIT;
-        } else if Self::NEEDS_DROP {
-            tag |= ALIVE_BIT;
+            tag &= !VERSION_MASK;
         }
         if C::EPOCHS {
             tag = (tag & !EPOCH_MASK) | ((self.epoch() << EPOCH_SHIFT) & EPOCH_MASK);
@@ -1382,6 +1380,29 @@ mod tests {
             cache.clear();
             assert_eq!(cache.get(&42), None, "failed at clear #{i}");
         }
+    }
+
+    #[test]
+    fn zero_hash_misses_empty_and_removed_buckets() {
+        #[derive(Default)]
+        struct ZeroHasher;
+        impl core::hash::Hasher for ZeroHasher {
+            fn finish(&self) -> u64 {
+                0
+            }
+
+            fn write(&mut self, _: &[u8]) {}
+        }
+
+        let cache = super::Cache::<u64, u64, _>::new(
+            64,
+            core::hash::BuildHasherDefault::<ZeroHasher>::new(),
+        );
+        assert_eq!(cache.get(&0), None);
+        cache.insert(0, 42);
+        assert_eq!(cache.remove(&0), Some(42));
+        assert_eq!(cache.get(&0), None);
+        assert_eq!(cache.remove(&0), None);
     }
 
     #[test]
