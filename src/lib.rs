@@ -521,10 +521,12 @@ where
                         stats.record_insert(&(*data).0, &(*data).1, None);
                     }
                 }
+            } else if Self::NEEDS_DROP && is_alive {
+                let old = ptr::replace(data, make_entry());
+                bucket.unlock(tag);
+                drop(old);
+                return;
             } else {
-                if Self::NEEDS_DROP && is_alive {
-                    ptr::drop_in_place(data);
-                }
                 do_write(data, make_entry);
             }
         }
@@ -1484,6 +1486,32 @@ mod tests {
         cache.clear();
         assert_eq!(cache.get(&1), None);
         assert_eq!(cache.remove(&1), None);
+    }
+
+    #[test]
+    fn no_stats_evict_panicking_drop() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        #[derive(Clone)]
+        struct Value<'a>(&'a Cell<usize>);
+        impl Drop for Value<'_> {
+            fn drop(&mut self) {
+                let n = self.0.get();
+                self.0.set(n + 1);
+                if n == 0 {
+                    panic!("first drop");
+                }
+            }
+        }
+
+        let count = Cell::new(0);
+        let cache = NoStatsCache::new(64, Default::default());
+        cache.insert(1, Value(&count));
+        let result = catch_unwind(AssertUnwindSafe(|| cache.insert(1, Value(&count))));
+        assert!(result.is_err());
+        assert_eq!(count.get(), 1);
+        drop(cache);
+        assert_eq!(count.get(), 2);
     }
 
     #[test]
