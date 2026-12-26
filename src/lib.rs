@@ -6,6 +6,10 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+#[cfg(target_has_atomic = "16")]
+use core::sync::atomic::AtomicU16;
+#[cfg(target_has_atomic = "32")]
+use core::sync::atomic::AtomicU32;
 use core::{
     cell::UnsafeCell,
     convert::Infallible,
@@ -393,7 +397,7 @@ where
                     }
                 }
             }
-        } else if let Some(prev) = bucket.try_lock_ret(Some(tag)) {
+        } else if let Some(prev) = bucket.try_lock_ret(Some(tag), false) {
             // SAFETY: We hold the lock and bucket is alive, so we have exclusive access.
             let (ck, v) = unsafe { (*bucket.data.get()).assume_init_ref() };
             if key.equivalent(ck) {
@@ -429,7 +433,7 @@ where
     /// Returns the value if the key was present in the cache.
     pub fn remove<Q: ?Sized + Hash + Equivalent<K>>(&self, key: &Q) -> Option<V> {
         let (bucket, tag) = self.calc(key);
-        if let Some(prev) = bucket.try_lock_ret(Some(tag)) {
+        if let Some(prev) = bucket.try_lock_ret(Some(tag), Self::LOCK_FREE_READS) {
             let data = bucket.data.get();
             // SAFETY: We hold the lock and bucket is alive. Lock-free readers only read.
             let (ck, v) = unsafe { (*data).assume_init_ref() };
@@ -478,7 +482,7 @@ where
             unsafe { ptr::write(ptr, f()) };
         }
 
-        let Some(prev_tag) = bucket.try_lock_ret(None) else {
+        let Some(prev_tag) = bucket.try_lock_ret(None, false) else {
             return;
         };
 
@@ -508,20 +512,25 @@ where
             let is_alive = (prev_tag & !LOCKED_BIT) != 0;
             let data = bucket.data.get().cast::<(K, V)>();
 
-            if C::STATS && cfg!(feature = "stats") {
-                #[cfg(feature = "stats")]
+            #[cfg(feature = "stats")]
+            if C::STATS
+                && let Some(stats) = &self.stats
+            {
                 if is_alive {
                     let (old_key, old_value) = ptr::replace(data, make_entry());
-                    if let Some(stats) = &self.stats {
-                        stats.record_insert(&(*data).0, &(*data).1, Some((&old_key, &old_value)));
-                    }
+                    stats.record_insert(&(*data).0, &(*data).1, Some((&old_key, &old_value)));
                 } else {
                     do_write(data, make_entry);
-                    if let Some(stats) = &self.stats {
-                        stats.record_insert(&(*data).0, &(*data).1, None);
-                    }
+                    stats.record_insert(&(*data).0, &(*data).1, None);
                 }
             } else {
+                if Self::NEEDS_DROP && is_alive {
+                    ptr::drop_in_place(data);
+                }
+                do_write(data, make_entry);
+            }
+            #[cfg(not(feature = "stats"))]
+            {
                 if Self::NEEDS_DROP && is_alive {
                     ptr::drop_in_place(data);
                 }
@@ -679,10 +688,12 @@ impl<T> Bucket<T> {
     }
 
     #[inline]
-    fn try_lock_ret(&self, expected: Option<usize>) -> Option<usize> {
+    fn try_lock_ret(&self, expected: Option<usize>, mask_version: bool) -> Option<usize> {
         let state = self.tag.load(Ordering::Relaxed);
         if let Some(expected) = expected {
-            if state & !VERSION_MASK != expected & !VERSION_MASK {
+            let matches =
+                if mask_version { state & !VERSION_MASK == expected } else { state == expected };
+            if !matches {
                 return None;
             }
         } else if state & LOCKED_BIT != 0 {
@@ -723,20 +734,38 @@ const fn next_version(state: usize) -> usize {
 }
 
 /// Copies a `T` out of `src` using relaxed atomic loads.
+///
+/// # Safety
+///
+/// `src` must be aligned to `align_of::<usize>()` (guaranteed for `Bucket::data`, which follows
+/// `tag: AtomicUsize` inside a 128-byte-aligned `#[repr(C)]` struct).
 #[inline(always)]
 unsafe fn atomic_load<T>(src: *const T) -> MaybeUninit<T> {
     let mut dst = MaybeUninit::<T>::uninit();
     let (s, d) = (src.cast::<u8>(), dst.as_mut_ptr().cast::<u8>());
     let w = mem::size_of::<usize>();
+    let size = mem::size_of::<T>();
     let mut i = 0;
     unsafe {
-        while i + w <= mem::size_of::<T>() {
+        while i + w <= size {
             // `AtomicPtr` preserves provenance if `T` contains pointers.
             let x = AtomicPtr::<u8>::from_ptr(s.add(i).cast_mut().cast()).load(Ordering::Relaxed);
             d.add(i).cast::<*mut u8>().write_unaligned(x);
             i += w;
         }
-        while i < mem::size_of::<T>() {
+        #[cfg(target_has_atomic = "32")]
+        if i + 4 <= size {
+            let x = AtomicU32::from_ptr(s.add(i).cast_mut().cast()).load(Ordering::Relaxed);
+            d.add(i).cast::<u32>().write_unaligned(x);
+            i += 4;
+        }
+        #[cfg(target_has_atomic = "16")]
+        if i + 2 <= size {
+            let x = AtomicU16::from_ptr(s.add(i).cast_mut().cast()).load(Ordering::Relaxed);
+            d.add(i).cast::<u16>().write_unaligned(x);
+            i += 2;
+        }
+        while i < size {
             *d.add(i) = AtomicU8::from_ptr(s.add(i).cast_mut()).load(Ordering::Relaxed);
             i += 1;
         }
@@ -745,18 +774,36 @@ unsafe fn atomic_load<T>(src: *const T) -> MaybeUninit<T> {
 }
 
 /// Copies `src` into `dst` using relaxed atomic stores.
+///
+/// # Safety
+///
+/// `dst` must be aligned to `align_of::<usize>()` (guaranteed for `Bucket::data`, which follows
+/// `tag: AtomicUsize` inside a 128-byte-aligned `#[repr(C)]` struct).
 #[inline(always)]
 unsafe fn atomic_store<T>(dst: *mut T, src: &T) {
     let (s, d) = ((src as *const T).cast::<u8>(), dst.cast::<u8>());
     let w = mem::size_of::<usize>();
+    let size = mem::size_of::<T>();
     let mut i = 0;
     unsafe {
-        while i + w <= mem::size_of::<T>() {
+        while i + w <= size {
             let x = s.add(i).cast::<*mut u8>().read_unaligned();
             AtomicPtr::from_ptr(d.add(i).cast()).store(x, Ordering::Relaxed);
             i += w;
         }
-        while i < mem::size_of::<T>() {
+        #[cfg(target_has_atomic = "32")]
+        if i + 4 <= size {
+            let x = s.add(i).cast::<u32>().read_unaligned();
+            AtomicU32::from_ptr(d.add(i).cast()).store(x, Ordering::Relaxed);
+            i += 4;
+        }
+        #[cfg(target_has_atomic = "16")]
+        if i + 2 <= size {
+            let x = s.add(i).cast::<u16>().read_unaligned();
+            AtomicU16::from_ptr(d.add(i).cast()).store(x, Ordering::Relaxed);
+            i += 2;
+        }
+        while i < size {
             AtomicU8::from_ptr(d.add(i)).store(*s.add(i), Ordering::Relaxed);
             i += 1;
         }
@@ -1572,5 +1619,36 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn lock_free_unaligned_tail_sizes() {
+        macro_rules! check_size {
+            ($k:ty, $v:ty, $make_k:expr, $make_v:expr) => {{
+                let cache: LockFreeCache<$k, $v> = LockFreeCache::new(64, Default::default());
+                for i in 0u8..32 {
+                    let k = ($make_k)(i);
+                    let v1 = ($make_v)(i);
+                    let v2 = ($make_v)(i.wrapping_add(100));
+                    cache.insert(k, v1);
+                    assert_eq!(cache.get(&k), Some(v1));
+                    cache.insert(k, v2);
+                    assert_eq!(cache.get(&k), Some(v2));
+                    assert_eq!(cache.remove(&k), Some(v2));
+                    assert_eq!(cache.get(&k), None);
+                }
+            }};
+        }
+
+        // Exercise every size_of::<(K, V)>() % 8 remainder (1..=7) plus multi-word tails.
+        check_size!(u8, u8, |i: u8| i, |i: u8| i.wrapping_mul(3)); // 2 bytes
+        check_size!(u8, [u8; 2], |i: u8| i, |i: u8| [i, i ^ 0x55]); // 3 bytes
+        check_size!(u16, u16, |i: u8| i as u16, |i: u8| (i as u16) * 257); // 4 bytes
+        check_size!(u8, [u8; 4], |i: u8| i, |i: u8| [i, i + 1, i + 2, i + 3]); // 5 bytes
+        check_size!(u16, [u8; 4], |i: u8| i as u16, |i: u8| [i, i + 1, i + 2, i + 3]); // 6 bytes
+        check_size!(u8, [u8; 6], |i: u8| i, |i: u8| [i; 6]); // 7 bytes
+        check_size!(u8, [u8; 8], |i: u8| i, |i: u8| [i; 8]); // 9 bytes
+        check_size!(u16, [u8; 9], |i: u8| i as u16, |i: u8| [i; 9]); // 12 bytes
+        check_size!([u8; 8], [u8; 7], |i: u8| [i; 8], |i: u8| [i.wrapping_mul(7); 7]); // 15 bytes
     }
 }
